@@ -1,0 +1,226 @@
+name: Render Hindi Ghost Short
+
+on:
+  workflow_dispatch:
+    inputs:
+      with_voice:
+        description: 'Generate ElevenLabs voice + captions (requires ELEVENLABS_API_KEY secret)'
+        type: boolean
+        default: false
+      target_duration:
+        description: 'Target duration in seconds (for fit.py)'
+        type: string
+        default: '40'
+
+jobs:
+  render:
+    name: Render 1080x1920 Hindi Ghost Short
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      # ─── Checkout ──────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ─── Setup Node.js ────────────────────────────────────────
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: engine/package-lock.json
+
+      # ─── System dependencies ──────────────────────────────────
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            python3 \
+            python3-pip \
+            python3-venv \
+            libnss3 \
+            libatk1.0-0 \
+            libatk-bridge2.0-0 \
+            libcups2 \
+            libdrm2 \
+            libxkbcommon0 \
+            libxcomposite1 \
+            libxdamage1 \
+            libxfixes3 \
+            libxrandr2 \
+            libgbm1 \
+            libasound2 \
+            libpango-1.0-0 \
+            libcairo2 \
+            libatspi2.0-0 \
+            fonts-liberation \
+            fonts-noto-color-emoji \
+            fonts-dejavu-core \
+            ca-certificates
+          sudo rm -rf /var/lib/apt/lists/*
+
+      # ─── Python dependencies ──────────────────────────────────
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip --break-system-packages
+          python3 -m pip install pillow --break-system-packages
+
+      # ─── Clone claude-3d-animated-shorts skill ────────────────
+      - name: Clone claude-3d-animated-shorts skill
+        run: |
+          git clone --depth 1 https://github.com/thuann-vn/claude-3d-animated-shorts /tmp/claude-3d-animated-shorts
+          cd /tmp/claude-3d-animated-shorts
+          bash scripts/fetch-assets.sh
+
+      # ─── Prepare engine directory ─────────────────────────────
+      - name: Prepare engine directory
+        run: |
+          cp -r /tmp/claude-3d-animated-shorts/engine .
+          mkdir -p engine/film
+          cp film/ph_lines.json engine/film/ph_lines.json
+          cp film/ph_words.json engine/film/ph_words.json
+
+      # ─── Install npm dependencies ─────────────────────────────
+      - name: Install npm dependencies
+        working-directory: ./engine
+        run: npm ci
+
+      # ─── Install Puppeteer Chrome ─────────────────────────────
+      - name: Install Puppeteer Chrome
+        working-directory: ./engine
+        run: |
+          npx puppeteer browsers install chrome@stable
+          # Find the installed chrome binary
+          CHROME_PATH=$(find ~/.cache/puppeteer/chrome -name "chrome" -type f 2>/dev/null | head -1)
+          echo "CHROME_PATH=$CHROME_PATH" >> $GITHUB_ENV
+          echo "Chrome found at: $CHROME_PATH"
+
+      # ─── Render video (1080x1920, 30fps) ──────────────────────
+      - name: Render video
+        working-directory: ./engine
+        env:
+          CHROME: ${{ env.CHROME_PATH }}
+          STYLE: ph
+          PAGE: index.html
+          LOOK: c
+          XQ: ""
+        run: |
+          echo "Using Chrome: $CHROME"
+          echo "Render params: 1080x1920 30fps STYLE=ph"
+          CHROME="$CHROME" STYLE=ph node render.cjs out/video.mp4 1080 1920 30
+          ls -la out/video.mp4
+
+      # ─── Generate script.json for TTS (from ph_lines.json) ────
+      - name: Generate script.json for TTS
+        if: ${{ inputs.with_voice == true }}
+        working-directory: ./engine
+        run: |
+          python3 << 'EOF'
+          import json
+          with open('film/ph_lines.json', 'r', encoding='utf-8') as f:
+              lines = json.load(f)
+
+          script_lines = []
+          for i, line in enumerate(lines):
+              script_lines.append({
+                  "id": f"L{i}",
+                  "vo": line["text"]
+              })
+
+          with open('script.json', 'w', encoding='utf-8') as f:
+              json.dump({"lines": script_lines}, f, ensure_ascii=False, indent=2)
+
+          print("Generated script.json with", len(script_lines), "lines")
+          for l in script_lines:
+              print(f"  {l['id']}: {l['vo'][:60]}...")
+          EOF
+
+      # ─── ElevenLabs TTS ───────────────────────────────────────
+      - name: Generate voice (ElevenLabs)
+        if: ${{ inputs.with_voice == true && secrets.ELEVENLABS_API_KEY != '' }}
+        working-directory: ./engine
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          VOICE: aN7cv9yXNrfIR87bDmyD  # Ninh Đôn (Vietnamese male) - change if needed
+          SPEED: "1.2"
+          MODEL: eleven_v3
+          LANG_CODE: hi  # Hindi
+        run: |
+          node tools/tts.mjs
+          ls -la voice_raw.mp3 timing_raw.json
+
+      # ─── Fit tempo to target duration ─────────────────────────
+      - name: Fit audio tempo
+        if: ${{ inputs.with_voice == true && secrets.ELEVENLABS_API_KEY != '' }}
+        working-directory: ./engine
+        run: |
+          python3 tools/fit.py --target ${{ inputs.target_duration }}
+          ls -la voice.wav timing.json
+
+      # ─── Generate captions overlay ────────────────────────────
+      - name: Generate captions overlay
+        if: ${{ inputs.with_voice == true && secrets.ELEVENLABS_API_KEY != '' }}
+        working-directory: ./engine
+        env:
+          CAP_Y: "0.8"
+          FONT: ./film/Inter-Black.otf
+        run: |
+          python3 tools/captions.py
+          ls -la cap/overlay.mov
+
+      # ─── Composite final video ────────────────────────────────
+      - name: Composite final video (video + captions + voice)
+        if: ${{ inputs.with_voice == true && secrets.ELEVENLABS_API_KEY != '' }}
+        working-directory: ./engine
+        run: |
+          ffmpeg -v error -y \
+            -i out/video.mp4 \
+            -i cap/overlay.mov \
+            -i voice.wav \
+            -filter_complex "[0:v][1:v]overlay[vv];[vv][2:a]amix=inputs=2:duration=first,aloudnorm=I=-14" \
+            -c:v libx264 -crf 20 -preset veryfast -pix_fmt yuv420p \
+            out/final.mp4
+          cp out/final.mp4 ../../final.mp4
+          ls -la ../../final.mp4
+
+      # ─── Upload raw video artifact ────────────────────────────
+      - name: Upload raw video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hindi-ghost-video-raw
+          path: engine/out/video.mp4
+          retention-days: 7
+          if-no-files-found: error
+
+      # ─── Upload final video artifact ──────────────────────────
+      - name: Upload final video artifact (with voice + captions)
+        if: ${{ inputs.with_voice == true && secrets.ELEVENLABS_API_KEY != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hindi-ghost-video-final
+          path: final.mp4
+          retention-days: 7
+          if-no-files-found: error
+
+      # ─── Summary ──────────────────────────────────────────────
+      - name: Print summary
+        run: |
+          echo "## Render Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Item | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Raw video (1080x1920, 30fps) | ✅ Uploaded as artifact |" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ inputs.with_voice }}" = "true" ] && [ "${{ secrets.ELEVENLABS_API_KEY }}" != "" ]; then
+            echo "| Final video (voice + captions) | ✅ Uploaded as artifact |" >> $GITHUB_STEP_SUMMARY
+            echo "| Voice | ElevenLabs (Hindi) |" >> $GITHUB_STEP_SUMMARY
+            echo "| Captions | Word-by-word + cards |" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "| Final video | ⏭️ Skipped (set with_voice=true + ELEVENLABS_API_KEY secret) |" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Download artifacts from the **Artifacts** section of this workflow run." >> $GITHUB_STEP_SUMMARY
